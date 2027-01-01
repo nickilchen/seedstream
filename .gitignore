@@ -1,0 +1,24 @@
+# --- build outputs ---
+dist/
+android-app/build/
+android-app/build-*/
+android-app/jni/*/*.so
+android-app/jni/*/*.h
+android-app/serverlib/client/
+android-app/debug.keystore
+
+# --- runtime data ---
+server/bin/
+server/config/
+server/torrent-data/
+config/
+torrent-data/
+
+# --- local toolchains ---
+.android-sdk/
+
+# --- misc ---
+*.exe
+node_modules/
+.DS_Store
+Thumbs.db
