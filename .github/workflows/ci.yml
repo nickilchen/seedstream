@@ -51,9 +51,13 @@ jobs:
           java-version: '17'
       - name: Install Android SDK packages
         run: |
-          # GitHub ubuntu runner 预装 Android SDK（ANDROID_SDK_ROOT 已设置，sdkmanager 在 PATH 中）
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
+          # GitHub ubuntu runner 预装 Android SDK（sdkmanager 不在 PATH，需按路径定位）
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
+          [ -n "$SDKMGR" ] || SDKMGR="$(command -v sdkmanager || true)"
+          echo "SDK=$SDK sdkmanager=$SDKMGR"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
       - name: Build APK
         env:
           SEEDSTREAM_UPDATE_TOKEN: ${{ secrets.SEEDSTREAM_UPDATE_TOKEN }}
