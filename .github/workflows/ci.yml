@@ -49,9 +49,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK packages
         run: |
+          # GitHub ubuntu runner 预装 Android SDK（ANDROID_SDK_ROOT 已设置，sdkmanager 在 PATH 中）
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
       - name: Build APK
