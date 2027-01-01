@@ -542,6 +542,185 @@ func addTorrentFromCacheBytes(client *torrent.Client, data []byte) (*torrent.Tor
 	return t, err
 }
 
+// ---- ModelScope dataset magnet-metadata cache (shared cache) ----
+// A token-protected ModelScope dataset acts as a shared infohash->metainfo
+// cache: reads are a single HTTP GET (~1s), writes are fire-and-forget
+// commits. This is the self-hosted equivalent of the cloud-drive metadata
+// cache: every instance that resolves a magnet feeds the shared pool.
+// Configured by env vars SEEDSTREAM_MS_ENDPOINT / SEEDSTREAM_MS_DATASET /
+// SEEDSTREAM_MS_TOKEN, or config/ms-cache.json (the Android app writes it
+// automatically from UpdateConfig). Disabled when dataset/token are absent.
+
+const msMagnetCachePrefix = "seedstream/magnet-cache/"
+const msMaxInlineBytes = 4 << 20
+
+type msCacheConfig struct {
+	Endpoint string `json:"endpoint"`
+	Dataset  string `json:"dataset"`
+	Token    string `json:"token"`
+}
+
+var (
+	msCfgMu   sync.Mutex
+	msCfg     *msCacheConfig
+	msCfgDone bool
+)
+
+func msCacheConfigPath() string {
+	return filepath.Join("config", "ms-cache.json")
+}
+
+func loadMSCacheConfig() *msCacheConfig {
+	msCfgMu.Lock()
+	defer msCfgMu.Unlock()
+	if msCfgDone {
+		return msCfg
+	}
+	msCfgDone = true
+	cfg := &msCacheConfig{
+		Endpoint: strings.TrimSpace(os.Getenv("SEEDSTREAM_MS_ENDPOINT")),
+		Dataset:  strings.TrimSpace(os.Getenv("SEEDSTREAM_MS_DATASET")),
+		Token:    strings.TrimSpace(os.Getenv("SEEDSTREAM_MS_TOKEN")),
+	}
+	if cfg.Endpoint == "" && cfg.Dataset == "" && cfg.Token == "" {
+		if data, err := os.ReadFile(msCacheConfigPath()); err == nil {
+			_ = json.Unmarshal(data, cfg)
+		}
+	}
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = "https://www.modelscope.ai"
+	}
+	if cfg.Dataset == "" || cfg.Token == "" {
+		return nil
+	}
+	msCfg = cfg
+	log.Printf("MS magnet cache enabled: dataset=%s endpoint=%s", cfg.Dataset, cfg.Endpoint)
+	return msCfg
+}
+
+func msCacheFileURL(cfg *msCacheConfig, infoHashHex string) string {
+	return fmt.Sprintf("%s/api/v1/datasets/%s/repo?Source=SDK&Revision=master&FilePath=%s&View=False",
+		strings.TrimRight(cfg.Endpoint, "/"), cfg.Dataset,
+		url.QueryEscape(msMagnetCachePrefix+infoHashHex+".torrent"))
+}
+
+// fetchMSCache downloads cached metainfo for infohash; nil on miss/error.
+func fetchMSCache(infoHashHex string) []byte {
+	cfg := loadMSCacheConfig()
+	if cfg == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, msCacheFileURL(cfg, infoHashHex), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || len(data) < 2 || data[0] != 'd' {
+		return nil
+	}
+	if _, err := metainfo.Load(bytes.NewReader(data)); err != nil {
+		return nil
+	}
+	return data
+}
+
+var (
+	msUploadOnce sync.Once
+	msUploadCh   = make(chan string, 128)
+)
+
+// enqueueMSUpload schedules an async commit of locally cached metainfo.
+func enqueueMSUpload(infoHashHex string) {
+	if loadMSCacheConfig() == nil {
+		return
+	}
+	msUploadOnce.Do(func() { go msUploadWorker() })
+	select {
+	case msUploadCh <- infoHashHex:
+	default:
+		log.Printf("MS magnet cache upload queue full, skipping %s", infoHashHex)
+	}
+}
+
+func msUploadWorker() {
+	for infoHashHex := range msUploadCh {
+		if err := uploadMetainfoToMS(infoHashHex); err != nil {
+			log.Printf("MS magnet cache upload failed for %s: %v", infoHashHex, err)
+		}
+	}
+}
+
+func uploadMetainfoToMS(infoHashHex string) error {
+	cfg := loadMSCacheConfig()
+	if cfg == nil {
+		return nil
+	}
+	data := loadMetadataCache(infoHashHex)
+	if data == nil {
+		return fmt.Errorf("no local cached metadata")
+	}
+	if len(data) > msMaxInlineBytes {
+		return fmt.Errorf("metadata too large (%d bytes)", len(data))
+	}
+	payload := map[string]interface{}{
+		"commit_message": "magnet-cache: " + infoHashHex,
+		"actions": []map[string]interface{}{{
+			"action":   "create",
+			"path":     msMagnetCachePrefix + infoHashHex + ".torrent",
+			"type":     "normal",
+			"size":     len(data),
+			"sha256":   "",
+			"content":  base64.StdEncoding.EncodeToString(data),
+			"encoding": "base64",
+		}},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	u := fmt.Sprintf("%s/api/v1/repos/datasets/%s/commit/master", strings.TrimRight(cfg.Endpoint, "/"), cfg.Dataset)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set("Cookie", "m_session_id="+cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Request-ID", strconv.FormatInt(time.Now().UnixNano(), 16))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var out struct {
+		Code    int
+		Message string
+		Success bool
+	}
+	if json.Unmarshal(respBody, &out) == nil && out.Code == 200 {
+		log.Printf("MS magnet cache uploaded: %s (%d bytes)", infoHashHex, len(data))
+		return nil
+	}
+	if strings.Contains(strings.ToLower(string(respBody)), "exist") {
+		return nil // already cached remotely
+	}
+	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+}
+
 // Helper function to try to set a field value using reflection
 // This is a bit hacky but might help override the client's dialer
 func setValue(obj interface{}, fieldName string, value interface{}) {
@@ -839,6 +1018,7 @@ func runTorrentFetch(f *inflightFetch) {
 
 	cached := loadMetadataCache(f.key)
 	var t *torrent.Torrent
+	var msFetched int32
 	if cached != nil {
 		log.Printf("Metadata cache hit for %s", f.key)
 		t, err = addTorrentFromCacheBytes(client, cached)
@@ -856,6 +1036,29 @@ func runTorrentFetch(f *inflightFetch) {
 		// Ask public .torrent caches in parallel; on a hit the metadata
 		// arrives over HTTP in seconds, bypassing slow DHT discovery.
 		t.AddSources(magnetCacheSources(f.key))
+		// MS dataset shared cache: parallel fast path, merges metainfo the
+		// moment it arrives so GotInfo fires without waiting for the swarm.
+		if loadMSCacheConfig() != nil {
+			go func(key string, tr *torrent.Torrent) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("MS cache merge panic for %s: %v", key, r)
+					}
+				}()
+				if data := fetchMSCache(key); data != nil {
+					atomic.StoreInt32(&msFetched, 1)
+					mi, e := metainfo.Load(bytes.NewReader(data))
+					if e != nil {
+						return
+					}
+					if e := tr.MergeSpec(torrent.TorrentSpecFromMetaInfo(mi)); e != nil {
+						log.Printf("MS cache merge failed for %s: %v", key, e)
+						return
+					}
+					log.Printf("MS magnet cache hit for %s", key)
+				}
+			}(f.key, t)
+		}
 	}
 
 	select {
@@ -871,6 +1074,9 @@ func runTorrentFetch(f *inflightFetch) {
 
 	if cached == nil {
 		saveMetadataCache(t)
+		if atomic.LoadInt32(&msFetched) == 0 {
+			enqueueMSUpload(f.key)
+		}
 	}
 
 	sessionID := t.InfoHash().HexString()

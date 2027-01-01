@@ -50,6 +50,7 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         // 在 App 进程内启动 Go 版 SeedStream 服务（127.0.0.1:3347），不依赖任何外部电脑/服务器
+        writeMSCacheConfig();
         int rc = GoBridge.start(getFilesDir().getAbsolutePath(), PORT);
         if (rc != 0) {
             showFatal("本地服务启动失败（错误码 " + rc + "）");
@@ -64,6 +65,35 @@ public class MainActivity extends Activity {
 
         // 启动后静默检查更新（有新版本才弹窗）
         webView.postDelayed(() -> UpdateManager.check(MainActivity.this, false), 2500);
+    }
+
+    /**
+     * 把内置的魔搭(MS)数据集配置写入 Go 服务的配置目录：
+     * Go 端用它做磁链元数据共享缓存（读命中 ~1s、解析成功异步回传）。
+     * 无 Token 构建（如本地调试）时跳过，Go 端自动禁用该功能。
+     */
+    private void writeMSCacheConfig() {
+        if (UpdateConfig.TOKEN == null || UpdateConfig.TOKEN.isEmpty()) {
+            return;
+        }
+        try {
+            java.io.File dir = new java.io.File(getFilesDir(), "config");
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            org.json.JSONObject j = new org.json.JSONObject();
+            j.put("endpoint", UpdateConfig.ENDPOINT);
+            j.put("dataset", UpdateConfig.DATASET);
+            j.put("token", UpdateConfig.TOKEN);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, "ms-cache.json"));
+            try {
+                fo.write(j.toString().getBytes("UTF-8"));
+            } finally {
+                fo.close();
+            }
+        } catch (Exception e) {
+            android.util.Log.w("SeedStream", "write ms-cache.json failed", e);
+        }
     }
 
     private int dp(int v) {
