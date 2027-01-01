@@ -33,6 +33,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/net/proxy"
+	"golang.org/x/time/rate"
 )
 
 var (
@@ -41,9 +42,7 @@ var (
 )
 
 type TorrentSession struct {
-	Client        *torrent.Client
 	Torrent       *torrent.Torrent
-	Port          int
 	LastUsed      time.Time
 	ActiveStreams int32
 	ProbeMu       sync.Mutex
@@ -375,8 +374,11 @@ func releasePort(port int) {
 	usedPorts.Delete(port)
 }
 
-// Initialize the torrent client with proxy settings
-func initTorrentWithProxy() (*torrent.Client, int, error) {
+// Build a torrent client using current proxy settings.
+// Called only from getSharedClient (and its rebuild path): a single long-lived
+// client serves all torrents, keeping the DHT routing table warm across
+// metadata fetches instead of cold-booting one per magnet link.
+func buildTorrentClient() (*torrent.Client, int, error) {
 	settingsMutex.RLock()
 	enableProxy := currentSettings.EnableProxy
 	proxyURL := currentSettings.ProxyURL
@@ -386,6 +388,10 @@ func initTorrentWithProxy() (*torrent.Client, int, error) {
 	config.DefaultStorage = storage.NewFile("./torrent-data")
 	port := getAvailablePort()
 	config.ListenPort = port
+
+	// Faster metadata discovery: dial peers more aggressively.
+	config.NominalDialTimeout = 5 * time.Second
+	config.DialRateLimiter = rate.NewLimiter(20, 20)
 
 	if enableProxy {
 		log.Println("Creating torrent client with proxy...")
@@ -429,6 +435,111 @@ func initTorrentWithProxy() (*torrent.Client, int, error) {
 		return nil, port, err
 	}
 	return client, port, nil
+}
+
+// Single shared torrent client for every torrent session. One warm client
+// keeps the DHT routing table, UPnP port mapping and peer connections alive,
+// so only the very first metadata fetch pays the full cold-start cost.
+var (
+	sharedClient     *torrent.Client
+	sharedClientPort int
+	sharedClientMu   sync.Mutex
+)
+
+func getSharedClient() (*torrent.Client, int, error) {
+	sharedClientMu.Lock()
+	defer sharedClientMu.Unlock()
+	if sharedClient != nil {
+		return sharedClient, sharedClientPort, nil
+	}
+	client, port, err := buildTorrentClient()
+	if err != nil {
+		return nil, port, err
+	}
+	sharedClient = client
+	sharedClientPort = port
+	return client, port, nil
+}
+
+// Close the shared client (dropping all sessions first). Used when proxy
+// settings change so the next fetch rebuilds with the new network config.
+func rebuildTorrentClient() {
+	sharedClientMu.Lock()
+	defer sharedClientMu.Unlock()
+	if sharedClient == nil {
+		return
+	}
+	sessions.Range(func(key, value interface{}) bool {
+		teardownSession(key, value.(*TorrentSession))
+		return true
+	})
+	sharedClient.Close()
+	sharedClient = nil
+	log.Println("Shared torrent client closed; a new one will be created on next use")
+}
+
+// Metadata cache: seedstream stores resolved metainfo per infohash, so the
+// same magnet resolves instantly on repeat use. This mirrors how cloud
+// drives (115/Quark/Thunder) resolve magnets so fast: they keep a massive
+// infohash->metadata cache filled by DHT crawler clusters; we keep a local
+// one filled by successful fetches.
+const metadataCacheDir = "config/metadata-cache"
+
+func metadataCachePath(infoHashHex string) string {
+	return filepath.Join(metadataCacheDir, infoHashHex+".torrent")
+}
+
+func loadMetadataCache(infoHashHex string) []byte {
+	data, err := os.ReadFile(metadataCachePath(infoHashHex))
+	if err != nil {
+		return nil
+	}
+	if len(data) == 0 || data[0] != 'd' {
+		return nil
+	}
+	return data
+}
+
+func saveMetadataCache(t *torrent.Torrent) {
+	if err := os.MkdirAll(metadataCacheDir, 0o755); err != nil {
+		return
+	}
+	infoHashHex := t.InfoHash().HexString()
+	var buf bytes.Buffer
+	mi := t.Metainfo()
+	if err := mi.Write(&buf); err != nil {
+		log.Printf("Failed to serialize metainfo for %s: %v", infoHashHex, err)
+		return
+	}
+	tmpPath := metadataCachePath(infoHashHex) + ".tmp"
+	if err := os.WriteFile(tmpPath, buf.Bytes(), 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, metadataCachePath(infoHashHex)); err != nil {
+		os.Remove(tmpPath)
+		return
+	}
+	log.Printf("Metadata cached for %s (%d bytes)", infoHashHex, buf.Len())
+}
+
+// Public .torrent caches serve metainfo straight over HTTP for known
+// infohashes. Verified live: itorrents.org (HTTPS) and btcache.me. When one
+// of them has the metadata we get it in ~1s instead of waiting for the DHT
+// swarm; misses retry in the background without affecting the peer path.
+func magnetCacheSources(infoHashHex string) []string {
+	return []string{
+		"https://itorrents.org/torrent/" + infoHashHex + ".torrent",
+		"http://btcache.me/torrent/" + infoHashHex + ".torrent",
+	}
+}
+
+func addTorrentFromCacheBytes(client *torrent.Client, data []byte) (*torrent.Torrent, error) {
+	mi, err := metainfo.Load(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	t, _, err := client.AddTorrentSpec(torrent.TorrentSpecFromMetaInfo(mi))
+	return t, err
 }
 
 // Helper function to try to set a field value using reflection
@@ -635,12 +746,29 @@ func setGlobalProxy() {
 
 // Default public trackers injected when a magnet link has no tr= parameters.
 // Only public trackers are added; infohash (xt) is unchanged.
+// Sourced from ngosang/trackerslist (best tier) + long-standing fallbacks.
+// More trackers => more peers => faster metadata (BEP-9) discovery.
 var defaultTrackers = []string{
-	"udp://tracker.opentrackr.org:1337/announce",
 	"udp://open.stealth.si:80/announce",
+	"udp://tracker.opentrackr.org:1337/announce",
+	"udp://tracker.torrent.eu.org:451/announce",
+	"udp://open.demonii.com:1337/announce",
+	"udp://open.tracker.cl:1337/announce",
 	"udp://exodus.desync.com:6969/announce",
-	"udp://tracker.dler.com:6969/announce",
-	"https://tracker.torrent.eu.org:443/announce",
+	"http://tracker.qu.ax:6969/announce",
+	"udp://tracker.theoks.net:6969/announce",
+	"udp://tracker-udp.gbitt.info:80/announce",
+	"udp://tracker.startwork.cv:1337/announce",
+	"udp://tracker.bittor.pw:1337/announce",
+	"udp://tracker.corpscorp.online:80/announce",
+	"http://tracker.dler.org:6969/announce",
+	"http://tracker.dler.com:6969/announce",
+	"http://tracker2.dler.org:80/announce",
+	"udp://explodie.org:6969/announce",
+	"https://tracker.aburaya.live:443/announce",
+	"https://track3r.site:443/announce",
+	"https://t1.hloli.org:443/announce",
+	"http://tracker.edkj.club:6969/announce",
 	"http://tracker.openbittorrent.com:80/announce",
 }
 
@@ -702,42 +830,52 @@ func runTorrentFetch(f *inflightFetch) {
 		close(f.done)
 	}()
 
-	client, port, err := initTorrentWithProxy()
+	client, _, err := getSharedClient()
 	if err != nil {
-		releasePort(port)
 		f.status = http.StatusInternalServerError
 		f.errMsg = "Failed to create torrent client"
 		return
 	}
 
-	t, err := client.AddMagnet(f.magnet)
+	cached := loadMetadataCache(f.key)
+	var t *torrent.Torrent
+	if cached != nil {
+		log.Printf("Metadata cache hit for %s", f.key)
+		t, err = addTorrentFromCacheBytes(client, cached)
+	} else {
+		t, err = client.AddMagnet(f.magnet)
+	}
 	if err != nil {
-		client.Close()
-		releasePort(port)
 		f.status = http.StatusBadRequest
 		f.errMsg = "Invalid magnet url"
 		return
 	}
 	log.Printf("Torrent added: %s", t.InfoHash().HexString())
 
+	if cached == nil {
+		// Ask public .torrent caches in parallel; on a hit the metadata
+		// arrives over HTTP in seconds, bypassing slow DHT discovery.
+		t.AddSources(magnetCacheSources(f.key))
+	}
+
 	select {
 	case <-t.GotInfo():
 		log.Printf("Successfully got torrent info for %s", t.InfoHash().HexString())
 	case <-time.After(3 * time.Minute):
 		t.Drop()
-		client.Close()
-		releasePort(port)
 		log.Printf("Metadata fetch timed out (3m) for %s", f.key)
 		f.status = http.StatusGatewayTimeout
 		f.errMsg = "3 minutes without metadata. If this is a private (PT) torrent, its tracker URL (tr=... with passkey) or original .torrent file is required."
 		return
 	}
 
+	if cached == nil {
+		saveMetadataCache(t)
+	}
+
 	sessionID := t.InfoHash().HexString()
 	sessions.Store(sessionID, &TorrentSession{
-		Client:     client,
 		Torrent:    t,
-		Port:       port,
 		LastUsed:   time.Now(),
 		ProbeCache: map[int]*ProbeResult{},
 	})
@@ -1276,12 +1414,10 @@ func handleRemux(w http.ResponseWriter, r *http.Request, session *TorrentSession
 }
 
 func teardownSession(key interface{}, session *TorrentSession) {
-	releasePort(session.Port)
+	// The client is shared across sessions and must stay alive; only drop
+	// this session's torrent from it. DHT routing table stays warm.
 	if session.Torrent != nil {
 		session.Torrent.Drop()
-	}
-	if session.Client != nil {
-		session.Client.Close()
 	}
 	sessions.Delete(key)
 }
@@ -1919,6 +2055,10 @@ func saveProxySettingsHandler(w http.ResponseWriter, r *http.Request) {
 	println("Proxy settings saved successfully")
 
 	setGlobalProxy()
+
+	// The shared torrent client dials with the old proxy config; rebuild it
+	// so metadata fetches use the new network settings.
+	rebuildTorrentClient()
 
 	respondWithJSON(w, http.StatusOK, map[string]string{"message": "Proxy settings saved successfully"})
 }
